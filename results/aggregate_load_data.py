@@ -1,0 +1,183 @@
+# Copyright 2026 Antonio Pelusi
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+import sys
+
+import pandas as pd
+
+from ._common import SYNTHETIC_PATTERN
+from ._common import get as _get
+
+
+def run(ctx):
+    print("===========================| LoadData started...\n")
+
+    _load_synthetic_files(ctx)
+
+    print("\n===========================| LoadData completed.")
+
+
+def _load_synthetic_files(ctx):
+    ctx.rows = []
+    ctx.skipped = []
+
+    for path in sorted(ctx.synthetics_dir.glob("*.json")):
+        match = SYNTHETIC_PATTERN.match(path.name)
+        if match is None:
+            ctx.skipped.append(path.name)
+            continue
+        model = match.group("model")
+        dataset = match.group("dataset")
+        epsilon_str = match.group("epsilon")
+        is_icl = match.group("icl") is not None
+        try:
+            row = _parse_file(path, model, dataset, epsilon_str, is_icl)
+            ctx.rows.append(row)
+        except (OSError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
+            print(f"  {'warning':<16}: skipping {path.name}: {exc}", file=sys.stderr)
+
+    if not ctx.rows:
+        raise FileNotFoundError("No synthetic files found or matched.")
+
+    ctx.rows.sort(key=_sort_key)
+    ctx.metrics_df = pd.DataFrame(ctx.rows)
+
+    print(f"  {'loaded':<16}: {len(ctx.rows)} rows")
+    if ctx.skipped:
+        print(f"  {'skipped':<16}: {len(ctx.skipped)} files")
+
+
+def _parse_file(path, model, dataset, epsilon_str, is_icl=False):
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    m = raw.get("metrics") or {}
+    records = raw.get("records") or []
+    discarded = raw.get("discarded") or []
+
+    total_attempts = len(records) + len(discarded)
+    discarded_count = len(discarded)
+    discarded_pct = (
+        round(100.0 * discarded_count / total_attempts, 4)
+        if total_attempts > 0
+        else None
+    )
+
+    tstr_means = [
+        _get(m, "utility", "tstr_tree", "mean"),
+        _get(m, "utility", "tstr_lr", "mean"),
+        _get(m, "utility", "tstr_rf", "mean"),
+        _get(m, "utility", "tstr_mlp", "mean"),
+    ]
+    trtr_means = [
+        _get(m, "utility", "trtr_tree", "mean"),
+        _get(m, "utility", "trtr_lr", "mean"),
+        _get(m, "utility", "trtr_rf", "mean"),
+        _get(m, "utility", "trtr_mlp", "mean"),
+    ]
+
+    tvd_total = _get(m, "fidelity", "tvd", "total")
+    mia_auc = _get(m, "privacy", "dcr_mia", "auc")
+    tstr_avg = _avg(*tstr_means)
+    trtr_avg = _avg(*trtr_means)
+
+    fidelity_rating = (
+        _clip_rating(100.0 * (1.0 - tvd_total)) if tvd_total is not None else None
+    )
+    utility_rating = (
+        _clip_rating(100.0 * tstr_avg / trtr_avg)
+        if tstr_avg is not None and trtr_avg
+        else None
+    )
+    privacy_rating = (
+        _clip_rating(100.0 * (1.0 - 2.0 * abs(mia_auc - 0.5)))
+        if mia_auc is not None
+        else None
+    )
+    avg_rating = _avg(fidelity_rating, utility_rating, privacy_rating)
+    if avg_rating is not None:
+        avg_rating = round(avg_rating, 2)
+
+    if is_icl:
+        epsilon_label = "icl"
+    elif epsilon_str is None:
+        epsilon_label = "no_dp"
+    else:
+        epsilon_label = epsilon_str
+
+    return {
+        "model": model,
+        "dataset": dataset,
+        "epsilon": epsilon_label,
+        "total_attempts": total_attempts,
+        "discarded_count": discarded_count,
+        "discarded_pct": discarded_pct,
+        "fidelity_rating": fidelity_rating,
+        "utility_rating": utility_rating,
+        "privacy_rating": privacy_rating,
+        "avg_rating": avg_rating,
+        "tvd_numerical": _get(m, "fidelity", "tvd", "numerical"),
+        "tvd_categorical": _get(m, "fidelity", "tvd", "categorical"),
+        "tvd_total": _get(m, "fidelity", "tvd", "total"),
+        "corr_max_error": _get(m, "fidelity", "correlation", "max_error"),
+        "corr_total_error": _get(m, "fidelity", "correlation", "total_error"),
+        "corr_worst_pair": " <-> ".join(
+            str(v) for v in (_get(m, "fidelity", "correlation", "worst_pair") or [])
+        )
+        or None,
+        "tstr_metric_name": _get(m, "utility", "metric_name"),
+        "tstr_tree_mean": tstr_means[0],
+        "tstr_tree_std": _get(m, "utility", "tstr_tree", "std"),
+        "tstr_lr_mean": tstr_means[1],
+        "tstr_lr_std": _get(m, "utility", "tstr_lr", "std"),
+        "tstr_rf_mean": tstr_means[2],
+        "tstr_rf_std": _get(m, "utility", "tstr_rf", "std"),
+        "tstr_mlp_mean": tstr_means[3],
+        "tstr_mlp_std": _get(m, "utility", "tstr_mlp", "std"),
+        "tstr_avg_mean": _avg(*tstr_means),
+        "trtr_tree_mean": trtr_means[0],
+        "trtr_tree_std": _get(m, "utility", "trtr_tree", "std"),
+        "trtr_lr_mean": trtr_means[1],
+        "trtr_lr_std": _get(m, "utility", "trtr_lr", "std"),
+        "trtr_rf_mean": trtr_means[2],
+        "trtr_rf_std": _get(m, "utility", "trtr_rf", "std"),
+        "trtr_mlp_mean": trtr_means[3],
+        "trtr_mlp_std": _get(m, "utility", "trtr_mlp", "std"),
+        "trtr_avg_mean": _avg(*trtr_means),
+        "dcr_mean_synt_to_train": _get(m, "privacy", "dcr_mean_synt_to_train"),
+        "dcr_train_mean": _get(m, "privacy", "dcr_train_mean"),
+        "dcr_ratio": _get(m, "privacy", "dcr_ratio"),
+        "qi_count_train": _get(m, "privacy", "qi_count_train"),
+        "qi_count_synt": _get(m, "privacy", "qi_count_synt"),
+        "mia_auc": _get(m, "privacy", "dcr_mia", "auc"),
+        "mia_accuracy": _get(m, "privacy", "dcr_mia", "accuracy"),
+        "mia_tpr_at_fpr_01": _get(m, "privacy", "dcr_mia", "tpr_at_fpr_01"),
+        "mia_tpr_at_fpr_1": _get(m, "privacy", "dcr_mia", "tpr_at_fpr_1"),
+        "mia_num_auc": _get(m, "privacy", "dcr_mia_num", "auc"),
+        "mia_num_accuracy": _get(m, "privacy", "dcr_mia_num", "accuracy"),
+        "mia_num_tpr_at_fpr_01": _get(m, "privacy", "dcr_mia_num", "tpr_at_fpr_01"),
+        "mia_num_tpr_at_fpr_1": _get(m, "privacy", "dcr_mia_num", "tpr_at_fpr_1"),
+        "mia_cat_auc": _get(m, "privacy", "dcr_mia_cat", "auc"),
+        "mia_cat_accuracy": _get(m, "privacy", "dcr_mia_cat", "accuracy"),
+        "mia_cat_tpr_at_fpr_01": _get(m, "privacy", "dcr_mia_cat", "tpr_at_fpr_01"),
+        "mia_cat_tpr_at_fpr_1": _get(m, "privacy", "dcr_mia_cat", "tpr_at_fpr_1"),
+    }
+
+
+def _sort_key(row):
+    eps = row["epsilon"]
+    if eps == "icl":
+        eps_sort = (0, 0.0)
+    elif eps == "no_dp":
+        eps_sort = (1, 0.0)
+    else:
+        eps_sort = (2, -float(eps))
+    return (row["dataset"], row["model"], eps_sort)
+
+
+def _clip_rating(value):
+    return round(min(max(value, 0.0), 100.0), 2)
+
+
+def _avg(*values):
+    vals = [v for v in values if v is not None]
+    return round(sum(vals) / len(vals), 6) if vals else None
